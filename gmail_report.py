@@ -109,6 +109,22 @@ def send_message(config, content):
         payload['recipients'] = optional_recipients[0]
     if len(optional_recipients)>1:
         payload['school_code'] = optional_recipients[1]
+    if len(optional_recipients)>2 and optional_recipients[2]:
+        payload['sender_email'] = optional_recipients[2]
+    if len(optional_recipients)>3:
+        payload['school_name'] = optional_recipients[3]
+    _post(endpoint, payload)
+
+
+def send_test_message(config, recipients, school_name):
+    endpoint, token, school_code, sender_email = config
+    validate_settings(['09:00'], recipients)
+    _post(endpoint, {'kind': 'test', 'token': token, 'school_code': school_code,
+                     'sender_email': sender_email, 'recipients': recipients,
+                     'school_name': school_name})
+
+
+def _post(endpoint, payload):
     request = urllib.request.Request(endpoint, data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
         headers={'Content-Type': 'application/json'}, method='POST')
     try:
@@ -116,7 +132,7 @@ def send_message(config, content):
             result = json.load(response)
         if not result.get('ok'):
             raise DeliveryError('Email relay rejected request',
-                                permanent=result.get('error') in ('auth', 'config', 'invalid'))
+                                permanent=result.get('error') in ('auth', 'config', 'invalid', 'sender'))
     except urllib.error.HTTPError as error:
         raise DeliveryError(f'Email relay HTTP {error.code}',
                             permanent=400 <= error.code < 500 and error.code not in (408, 429)) from None

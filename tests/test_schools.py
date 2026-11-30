@@ -24,7 +24,7 @@ class SchoolsTest(unittest.TestCase):
         schools.registry(app.DATA_DIR).close()
         app.init_db()
         app.SECRET = app.load_secret()
-        schools.create(app.DATA_DIR, 'new-school', '新しい学校', 'school-password-123')
+        schools.create(app.DATA_DIR, 'new-school', '新しい学校', 'school-password-123', 'registrant@example.org')
         marker = app.CURRENT_SCHOOL.set('new-school')
         try:
             app.init_db()
@@ -103,15 +103,40 @@ class SchoolsTest(unittest.TestCase):
         status, _, page = self.request('GET', '/admin/schools', headers={'Cookie': cookie})
         self.assertEqual(status, 200)
         csrf = re.search(r"name='csrf' value='([^']+)'", page).group(1)
-        body = 'name=' + quote('第三の学校') + '&code=third-school&password=third-password-123&csrf=' + quote(csrf)
+        body = 'name=' + quote('第三の学校') + '&code=third-school&password=third-password-123&registrant_email=third%40example.org&csrf=' + quote(csrf)
         with patch.object(app, 'start_school_reporter'):
             status, headers, _ = self.request('POST', '/admin/schools/create', body,
                                                {'Cookie': cookie, 'Content-Type': 'application/x-www-form-urlencoded'})
         self.assertEqual(status, 303)
         self.assertEqual(headers['Location'], '/admin/schools?created=1')
         self.assertTrue((app.DATA_DIR/'schools'/'third-school'/'attendance.db').exists())
+        self.assertEqual(schools.get(app.DATA_DIR,'third-school')['registrant_email'],'third@example.org')
         status, _, _ = self.request('GET', '/s/new-school/admin/schools', headers={'Cookie': cookie})
         self.assertEqual(status, 404)
+
+    def test_other_school_does_not_use_default_gmail_relay(self):
+        with patch.dict(app.os.environ, {'GMAIL_RELAY_URL': 'https://script.google.com/macros/s/old/exec',
+                                          'GMAIL_RELAY_TOKEN': 'old-token'}):
+            self.assertIsNone(app.school_relay_config('new-school'))
+            self.assertIsNotNone(app.school_relay_config('default'))
+
+    def test_test_mail_requires_login_and_uses_saved_recipients_only(self):
+        status, _, _ = self.request('POST','/s/new-school/admin/reports/test')
+        self.assertEqual(status,303)
+        status, headers, _ = self.request('POST','/s/new-school/teacher/login',
+                                         'password=school-password-123',
+                                         {'Content-Type':'application/x-www-form-urlencoded'})
+        cookie=headers['Set-Cookie'].split(';')[0]
+        status, _, page=self.request('GET','/s/new-school/admin/reports',headers={'Cookie':cookie})
+        csrf=re.search(r"action='/s/new-school/admin/reports/test'.*?name='csrf' value='([^']+)'",page).group(1)
+        schools.update(app.DATA_DIR,'new-school','新しい学校',relay_url='https://script.google.com/macros/s/new/exec',relay_token='x'*32)
+        with patch('gmail_report.send_test_message') as send:
+            status, headers, _=self.request('POST','/s/new-school/admin/reports/test','csrf='+quote(csrf),
+                                           {'Cookie':cookie,'Content-Type':'application/x-www-form-urlencoded'})
+        self.assertEqual(status,303)
+        self.assertEqual(headers['Location'],'/s/new-school/admin/reports?tested=1')
+        send.assert_called_once_with(('https://script.google.com/macros/s/new/exec','x'*32,'new-school','registrant@example.org'),
+                                     ['new@example.org'],'新しい学校')
 
 
 if __name__ == '__main__':

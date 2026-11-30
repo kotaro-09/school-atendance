@@ -9,6 +9,7 @@ const context = {
   PropertiesService:{getScriptProperties:()=>({getProperty:k=>props.get(k),setProperty:(k,v)=>props.set(k,v)})},
   CacheService:{getScriptCache:()=>({get:k=>cache.get(k),put:(k,v)=>cache.set(k,v)})},
   ContentService:{MimeType:{JSON:'json'},createTextOutput:text=>({setMimeType:()=>JSON.parse(text)})},
+  Session:{getEffectiveUser:()=>({getEmail:()=> 'registrant@example.org'})},
   MailApp:{sendEmail:message=>sent.push(message),getRemainingDailyQuota:()=>100}
 };
 vm.createContext(context);
@@ -20,16 +21,24 @@ assert.equal(send(report).ok,true);
 assert.equal(sent[0].to,'office@example.com');
 assert.equal(send(report).duplicate,true);
 assert.equal(sent.length,1);
-const otherSchool={...report,school_code:'another-school',report_id:'f'.repeat(64),body:report.subject+'\n【別の学校】\nreport'};
+const otherSchool={...report,school_code:'another-school',sender_email:'registrant@example.org',report_id:'f'.repeat(64),body:report.subject+'\n【別の学校】\nreport'};
 assert.equal(send(otherSchool).ok,true);
 assert.equal(send(otherSchool).duplicate,true);
 assert.equal(sent.length,2);
 assert.equal(send({...otherSchool,school_code:'../bad'}).error,'invalid');
+assert.equal(send({...otherSchool,sender_email:'someone-else@example.org'}).error,'sender');
+assert.equal(send({...otherSchool,sender_email:''}).error,'sender');
+const testMail={kind:'test',token:report.token,school_code:'another-school',sender_email:'registrant@example.org',
+  school_name:'サンプル学校',recipients:['registrant@example.org']};
+assert.equal(send(testMail).ok,true);
+assert.equal(sent.at(-1).to,'registrant@example.org');
+assert.equal(sent.at(-1).body.includes('学生・出席データは含みません'),true);
+assert.equal(send({...testMail,sender_email:'wrong@example.org'}).error,'sender');
 const account={kind:'student_account',token:'c'.repeat(40),to:'student@example.com',purpose:'reset',url:'https://chat.example.com/reset-password?token='+'t'.repeat(43),request_id:'b'.repeat(64)};
 assert.equal(send(account).ok,true);
-assert.equal(sent[2].to,'student@example.com');
+assert.equal(sent[3].to,'student@example.com');
 assert.equal(send(account).duplicate,true);
-assert.equal(sent.length,3);
+assert.equal(sent.length,4);
 assert.equal(send({...account,token:report.token}).error,'auth');
 assert.equal(send({...account,to:'one@example.com,two@example.com'}).error,'invalid');
 assert.equal(send({...account,url:'https://evil.example/reset-password?token='+'t'.repeat(43)}).error,'invalid');

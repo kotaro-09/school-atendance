@@ -22,6 +22,25 @@ function doPost(e) {
     }) || new Set(recipients.map(function(value) { return value.toLowerCase(); })).size !== recipients.length) {
       return reply_({ok: false, error: 'config'});
     }
+    var schoolCode = data.school_code === undefined ? 'default' : data.school_code;
+    if (typeof schoolCode !== 'string' || !/^[a-z][a-z0-9-]{1,30}$/.test(schoolCode)) {
+      return reply_({ok: false, error: 'invalid'});
+    }
+    // The sender must be the Google account that deployed this web app.
+    var expectedSender = data.sender_email || '';
+    if (typeof expectedSender !== 'string' ||
+        (schoolCode !== 'default' && !expectedSender) ||
+        (expectedSender && expectedSender.toLowerCase() !== Session.getEffectiveUser().getEmail().toLowerCase())) {
+      return reply_({ok: false, error: 'sender'});
+    }
+    if (data.kind === 'test') {
+      if (typeof data.school_name !== 'string' || !data.school_name.trim() || data.school_name.length > 100) {
+        return reply_({ok: false, error: 'invalid'});
+      }
+      MailApp.sendEmail({to: recipients.join(','), subject: '【テスト】登校状況メール',
+        body: data.school_name + 'の出席管理システムからのテストメールです。学生・出席データは含みません。'});
+      return reply_({ok: true});
+    }
     if (typeof data.body !== 'string' || data.body.length > 200000 ||
         typeof data.subject !== 'string' || !/^【登校状況】\d{4}-\d{2}-\d{2} (?:[01]\d|2[0-3]):[0-5]\d時点$/.test(data.subject) ||
         data.body.indexOf(data.subject) !== 0 ||
@@ -31,15 +50,12 @@ function doPost(e) {
     locked = lock.tryLock(1000);
     if (!locked) return reply_({ok: false, error: 'busy'});
     // Track each school separately when several schools share this relay.
-    var schoolCode = data.school_code === undefined ? 'default' : data.school_code;
-    if (typeof schoolCode !== 'string' || !/^[a-z][a-z0-9-]{1,30}$/.test(schoolCode)) {
-      return reply_({ok: false, error: 'invalid'});
-    }
     var reportKey = 'REPORT_' + data.subject.match(/(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2})時点$/).slice(1).join('') + '_' + schoolCode;
     if (props.getProperty(reportKey) === data.report_id) {
       return reply_({ok: true, duplicate: true});
     }
-    MailApp.sendEmail({to: recipients.join(','), subject: data.subject, body: data.body});
+    MailApp.sendEmail({to: recipients.join(','), subject: data.subject, body: data.body,
+      name: data.school_name || '出席管理システム'});
     props.setProperty(reportKey, data.report_id);
     return reply_({ok: true});
   } catch (error) {

@@ -157,6 +157,12 @@ def load_tenant_secret():
     except FileExistsError:pass
     return fp.read_bytes()
 
+def school_relay_config(code):
+    school=schools.get(DATA_DIR,code)
+    endpoint=school['relay_url'] or (os.environ.get('GMAIL_RELAY_URL','').strip() if code=='default' else '')
+    token=school['relay_token'] or (os.environ.get('GMAIL_RELAY_TOKEN','').strip() if code=='default' else '')
+    return (endpoint,token) if endpoint and token else None
+
 def start_school_reporter(code):
     if code in REPORTERS:return
     REPORTERS.add(code)
@@ -170,15 +176,14 @@ def start_school_reporter(code):
             with connect() as conn:
                 _,recipients=get_report_settings(conn)
             if not recipients:return None
-        endpoint=school['relay_url'] or os.environ.get('GMAIL_RELAY_URL','').strip()
-        token=school['relay_token'] or os.environ.get('GMAIL_RELAY_TOKEN','').strip()
-        return (endpoint,token) if endpoint and token else None
+        # Other schools must use a relay deployed by their own registrant.
+        return school_relay_config(code)
     def sender(relay,content):
         from gmail_report import send_message
         # Preserve the relay's fixed subject format; include the school in the body.
         first,separator,rest=content.partition('\n')
         named=first+'\n【'+schools.get(DATA_DIR,code)['name']+'】'+('\n'+rest if separator else '')
-        return send_message((*relay,code),named)
+        return send_message((*relay,code,schools.get(DATA_DIR,code)['registrant_email'],schools.get(DATA_DIR,code)['name']),named)
     try:start_reporter(connect,config=config,sender=sender)
     except Exception:
         REPORTERS.discard(code)
@@ -614,14 +619,17 @@ def admin_reports(message='',kind='ok',times=None,recipients=None):
     {msgbox(message,kind)}<div class='card'><form method='post' action='/admin/reports'>
     <div class='row'><label for='times'>確認時刻（1行に1つ、早い順）</label><textarea id='times' name='times' rows='5' required placeholder='09:00&#10;10:00'>{times_text}</textarea><p class='small'>1回目は全体の登校状況、2回目以降は1回目に未登校だった学生の状況を報告します。最大12回。</p></div>
     <div class='row'><label for='recipients'>送信先メールアドレス（1行に1件）</label><textarea id='recipients' name='recipients' rows='5' required placeholder='teacher@example.com'>{recipients_text}</textarea><p class='small'>追加・削除後に保存してください。最大30件。未設定の場合はGoogle側の従来のREPORT_TOが使われます。</p></div>
-    <button class='primary' type='submit'>設定を保存</button></form></div></div>""")
+    <button class='primary' type='submit'>設定を保存</button></form></div>
+    <div class='card'><h2>テスト送信</h2><p class='small'>保存済みの宛先全員にテストメールを送ります。学生名や出席データは含みません。先に送信先を保存してください。</p>
+    <form method='post' action='/admin/reports/test'><input type='hidden' name='csrf' value='{sign('test-report')}'><button class='secondary' type='submit'>テストメールを送信</button></form></div></div>""")
 
 def school_settings_page(message='',kind='ok'):
     s=schools.get(DATA_DIR,school_code())
-    relay=s['relay_url'] or os.environ.get('GMAIL_RELAY_URL','')
+    relay=s['relay_url'] or (os.environ.get('GMAIL_RELAY_URL','') if school_code()=='default' else '')
     return page('学校設定',f"""<div class='wrap'><div class='card top'><div class='big'>学校設定</div><a class='btn secondary' href='/teacher'>登校一覧へ</a></div>{msgbox(message,kind)}
     <div class='card'><form method='post' action='/admin/school' enctype='multipart/form-data'>
     <div class='row'><label>学校名</label><input name='name' maxlength='100' value='{html.escape(s['name'],quote=True)}' required></div>
+    <div class='row'><label>登録担当者のメールアドレス（送信元）</label><input type='email' name='registrant_email' maxlength='254' value='{html.escape(s['registrant_email'],quote=True)}' {'required' if school_code()!='default' else ''}><p class='small'>この担当者のGoogleアカウントで公開したApps Scriptを設定してください。他のメールアドレスからは送信できません。</p></div>
     <div class='row'><label>学校ロゴ（PNG・JPEG・WEBP、2 MBまで）</label><input type='file' name='logo' accept='image/png,image/jpeg,image/webp'></div>
     <div class='row'><label>新しい教職員パスワード（変更する場合のみ・12文字以上）</label><input type='password' name='password' autocomplete='new-password' minlength='12'></div>
     <div class='row'><label>メール中継URL（Google Apps Script）</label><input name='relay_url' value='{html.escape(relay,quote=True)}' placeholder='https://script.google.com/macros/s/.../exec'></div>
@@ -629,12 +637,13 @@ def school_settings_page(message='',kind='ok'):
     <input type='hidden' name='csrf' value='{sign('school-settings')}'><button class='primary'>保存</button></form><p class='small'>送信先と確認時刻は<a href='/admin/reports'>メール設定</a>から学校ごとに設定できます。</p></div></div>""")
 
 def schools_page(message='',kind='ok'):
-    rows=''.join(f"<tr><td>{html.escape(s['name'])}</td><td>{html.escape(s['code'])}</td><td><a href='{('/teacher' if s['code']=='default' else '/s/'+s['code']+'/teacher')}'>管理画面</a></td></tr>" for s in schools.all_schools(DATA_DIR))
+    rows=''.join(f"<tr><td>{html.escape(s['name'])}</td><td>{html.escape(s['code'])}</td><td>{html.escape(s['registrant_email'])}</td><td><a href='{('/teacher' if s['code']=='default' else '/s/'+s['code']+'/teacher')}'>管理画面</a></td></tr>" for s in schools.all_schools(DATA_DIR))
     return page('学校管理',f"""<div class='wrap'><div class='card top'><div class='big'>学校管理</div><a class='btn secondary' href='/admin/schools/logout'>ログアウト</a></div>{msgbox(message,kind)}
-    <div class='card'><table><thead><tr><th>学校名</th><th>学校コード</th><th>画面</th></tr></thead><tbody>{rows}</tbody></table></div>
+    <div class='card'><table><thead><tr><th>学校名</th><th>学校コード</th><th>登録担当者</th><th>画面</th></tr></thead><tbody>{rows}</tbody></table></div>
     <div class='card'><h2>学校を追加</h2><form method='post' action='/admin/schools/create'>
     <div class='row'><label>学校名</label><input name='name' maxlength='100' required></div>
     <div class='row'><label>学校コード（URLに使用、変更不可）</label><input name='code' pattern='[a-z][a-z0-9-]{{1,30}}' placeholder='new-school' required></div>
+    <div class='row'><label>登録担当者のメールアドレス（送信元）</label><input type='email' name='registrant_email' maxlength='254' required></div>
     <div class='row'><label>教職員パスワード（12文字以上）</label><input type='password' name='password' minlength='12' required></div>
     <input type='hidden' name='csrf' value='{sign('create-school')}'><button class='primary'>学校を追加</button></form></div></div>""")
 
@@ -1184,7 +1193,8 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers();self.wfile.write(body);return
         if p=='/admin/reports':
             if not self.require_teacher():return
-            return self.send_html(admin_reports('設定を保存しました。' if qs.get('saved')==['1'] else ''))
+            message='設定を保存しました。' if qs.get('saved')==['1'] else 'テストメールを送信しました。' if qs.get('tested')==['1'] else ''
+            return self.send_html(admin_reports(message))
         if p.startswith('/board/'):
             if not self.require_teacher():return
             return self.send_html(board_page(urllib.parse.unquote(p[len('/board/'):])) )
@@ -1258,7 +1268,7 @@ class Handler(BaseHTTPRequestHandler):
             fields=self.form()
             if verify(fields.get('csrf'))!='create-school':return self.send_html('invalid request',403)
             try:
-                code=fields.get('code','').strip();schools.create(DATA_DIR,code,fields.get('name',''),fields.get('password',''))
+                code=fields.get('code','').strip();schools.create(DATA_DIR,code,fields.get('name',''),fields.get('password',''),fields.get('registrant_email',''))
                 token=CURRENT_SCHOOL.set(code)
                 try:
                     init_db();load_tenant_secret();start_school_reporter(code)
@@ -1284,7 +1294,8 @@ class Handler(BaseHTTPRequestHandler):
                     im=Image.open(io.BytesIO(raw))
                     if im.format not in ('PNG','JPEG','WEBP') or im.width*im.height>4_000_000:raise ValueError('PNG・JPEG・WEBPのロゴを選択してください。')
                     im.thumbnail((800,800));out=io.BytesIO();im.convert('RGBA').save(out,format='PNG')
-                schools.update(DATA_DIR,school_code(),name,pw or None,relay,token or None)
+                registrant=schools.validate_email(fields.get('registrant_email',''),required=school_code()!='default')
+                schools.update(DATA_DIR,school_code(),name,pw or None,relay,token or None,registrant)
                 if logo:(school_dir()/'logo.png').write_bytes(out.getvalue())
                 start_school_reporter(school_code())
             except (ValueError,OSError,ImportError) as e:return self.send_html(school_settings_page(str(e),'error'),400)
@@ -1388,6 +1399,18 @@ class Handler(BaseHTTPRequestHandler):
                 with db() as c:save_report_settings(c,times,recipients)
             except ValueError as e:return self.send_html(admin_reports(str(e),'error',times,recipients),400)
             return self.redirect('/admin/reports?saved=1')
+        if p=='/admin/reports/test':
+            if not self.teacher_ok():return self.redirect('/teacher')
+            if verify(self.form().get('csrf'))!='test-report':return self.send_html('invalid request',403)
+            relay=school_relay_config(school_code())
+            with db() as conn:_,recipients=get_report_settings(conn)
+            if not relay or not recipients:return self.send_html(admin_reports('メール中継と送信先を設定してください。','error'),400)
+            try:
+                from gmail_report import send_test_message
+                send_test_message((*relay,school_code(),schools.get(DATA_DIR,school_code())['registrant_email']),recipients,school_name())
+            except Exception:
+                return self.send_html(admin_reports('テスト送信に失敗しました。中継URL、トークン、登録担当者のGoogleアカウントを確認してください。','error'),502)
+            return self.redirect('/admin/reports?tested=1')
         if p=='/admin/upload-photos':
             if not self.teacher_ok():return self.redirect('/teacher')
             try:
