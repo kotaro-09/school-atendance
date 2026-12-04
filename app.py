@@ -74,10 +74,19 @@ def db():
     c.execute('PRAGMA foreign_keys=ON'); c.execute('PRAGMA journal_mode=WAL')
     return c
 
+def period_attendance_enabled():
+    with db() as c:
+        row=c.execute('SELECT enabled FROM period_attendance_mode WHERE id=1').fetchone()
+    return bool(row and row['enabled'])
+
+
 def init_db():
     school_dir().mkdir(parents=True,exist_ok=True); photos_dir().mkdir(parents=True,exist_ok=True)
     with db() as c:
         c.executescript('''
+        CREATE TABLE IF NOT EXISTS period_attendance_mode(
+          id INTEGER PRIMARY KEY CHECK(id=1),enabled INTEGER NOT NULL CHECK(enabled IN (0,1))
+        );
         CREATE TABLE IF NOT EXISTS students(
           student_id TEXT PRIMARY KEY,name TEXT NOT NULL,class_name TEXT NOT NULL,class_slug TEXT NOT NULL,
           photo TEXT NOT NULL DEFAULT '',active INTEGER NOT NULL DEFAULT 1,updated_at TEXT NOT NULL DEFAULT ''
@@ -426,7 +435,7 @@ def daily_status_data(date_text=None):
                               'photo_v':photo_version(r['photo']),'arrived_at':arrived,'present':is_present,
                               'source':r['source'] or ''})
     for g in groups:g['absent']=g['total']-g['present']
-    return {'date':date_text,'total':len(rows),'present':present,'absent':len(rows)-present,'groups':groups,'updated_at':now_text()}
+    return {'date':date_text,'total':len(rows),'present':present,'absent':len(rows)-present,'groups':groups,'period_attendance_enabled':period_attendance_enabled(),'updated_at':now_text()}
 
 CSS='''
 *{box-sizing:border-box}body{margin:0;background:#f4f6f8;color:#17202a;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Yu Gothic',sans-serif}
@@ -470,7 +479,7 @@ def dashboard():
 const esc=s=>String(s??'').replace(/[&<>'"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));
 let latest=null;
 function personCard(s){let pic=s.photo?`<img class="photo" src="/photo/${encodeURIComponent(s.photo)}?v=${encodeURIComponent(s.photo_v||'0')}">`:`<div class="photo"></div>`;let state=s.present?`<div class="time arrived-text">登校 ${esc(s.arrived_at.slice(11,16))}</div>`:`<div class="time absent-text">未登校・欠席</div>`;let action=s.present?'remove':'arrive';let label=s.present?'取消':'手動登録';return `<article class="attendance-card ${s.present?'arrived':'pending'}" data-find="${esc((s.name+' '+s.student_id).toLowerCase())}">${pic}<div class="student-info"><div class="name">${esc(s.name)}</div><div class="sid">${esc(s.student_id)}</div>${state}</div><button class="manualbtn ${s.present?'secondary':'primary'}" data-id="${esc(s.student_id)}" data-action="${action}">${label}</button></article>`}
-function render(d){latest=d;document.getElementById('allCount').textContent=d.total;document.getElementById('presentCount').textContent=d.present;document.getElementById('absentCount').textContent=d.absent;document.getElementById('lastUpdate').textContent=`最終更新 ${d.updated_at.slice(11,19)}`;document.getElementById('classGroups').innerHTML=d.groups.length?d.groups.map(g=>`<section class="card classsection"><div class="top"><div><h2>${esc(g.class_name)}</h2><div class="classsummary">在籍 ${g.total}名　<span class="arrived-text">登校 ${g.present}名</span>　<span class="absent-text">未登校・欠席 ${g.absent}名</span></div></div></div><div class="attendance-list">${g.students.map(personCard).join('')}</div></section>`).join(''):'<div class="card">在籍学生が登録されていません。</div>';bind();filter()}
+function render(d){latest=d;document.getElementById('allCount').textContent=d.total;document.getElementById('presentCount').textContent=d.present;document.getElementById('absentCount').textContent=d.absent;document.getElementById('lastUpdate').textContent=`最終更新 ${d.updated_at.slice(11,19)}`;document.getElementById('classGroups').innerHTML=d.groups.length?d.groups.map(g=>`<section class="card classsection"><div class="top"><div><h2>${esc(g.class_name)}</h2><div class="classsummary">在籍 ${g.total}名　<span class="arrived-text">登校 ${g.present}名</span>　<span class="absent-text">未登校・欠席 ${g.absent}名</span></div></div>${d.period_attendance_enabled?`<a class="btn secondary" href="/teacher/class/${encodeURIComponent(g.class_slug)}">時限別の出欠</a>`:''}</div><div class="attendance-list">${g.students.map(personCard).join('')}</div></section>`).join(''):'<div class="card">在籍学生が登録されていません。</div>';bind();filter()}
 async function load(){let r=await fetch('/api/daily-status',{cache:'no-store'});if(r.ok)render(await r.json())}
 function bind(){document.querySelectorAll('.manualbtn').forEach(b=>b.onclick=async()=>{let removing=b.dataset.action==='remove';if(removing&&!confirm('この学生の本日の登校記録を取り消しますか？'))return;let q=new URLSearchParams({action:b.dataset.action});let r=await fetch('/api/daily-record/'+encodeURIComponent(b.dataset.id),{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:q});let d=await r.json();if(!r.ok)alert(d.error||'処理できませんでした');else load()})}
 function filter(){let q=document.getElementById('studentSearch').value.trim().toLowerCase();document.querySelectorAll('.attendance-card').forEach(x=>x.style.display=!q||x.dataset.find.includes(q)?'flex':'none')}
@@ -575,11 +584,11 @@ const esc=s=>String(s??'').replace(/[&<>'"]/g,c=>({{'&':'&amp;','<':'&lt;','>':'
 const options={json.dumps(list(STATUS_OPTIONS),ensure_ascii=False)};
 function photo(s){{return s.photo?`<img class="photo" src="/photo/${{encodeURIComponent(s.photo)}}?v=${{encodeURIComponent(s.photo_v||'0')}}">`:`<div class="photo"></div>`}}
 function row(s){{let st=s.status||'未登録';let opts=(st==='未登録'?`<option value="" selected>未登録</option>`:'')+options.map(x=>`<option ${{x===st?'selected':''}}>${{x}}</option>`).join('');return `<div class="statusrow status-${{esc(st)}} statusgrid" data-id="${{esc(s.student_id)}}">${{photo(s)}}<div><div class="name">${{esc(s.name)}}</div><div class="sid">${{esc(s.student_id)}}</div>${{s.scan_time?`<div class="time">QR ${{esc(s.scan_time.slice(11,19))}}</div>`:''}}</div><select class="status-select">${{opts}}</select><input class="time-input" type="time" value="${{esc(s.status_time)}}" aria-label="時刻"><input class="reason-input" value="${{esc(s.reason)}}" placeholder="理由（例：電車遅延）"><button class="primary savebtn" type="button">保存</button></div>`}}
-async function load(){{let r=await fetch(`/api/period-status/${{encodeURIComponent(slug)}}/${{period}}`,{{cache:'no-store'}});if(!r.ok)return;let d=await r.json();let st=document.getElementById('state');st.textContent=d.open?'受付中':(d.started?'受付終了':'未実施');st.className='pill '+(d.open?'open':(d.started?'closed':'unstarted'));document.getElementById('present').textContent=d.counts['出席']||0;document.getElementById('late').textContent=d.counts['遅刻']||0;document.getElementById('absent').textContent=d.counts['欠席']||0;document.getElementById('pending').textContent=d.pending||0;if(document.activeElement===document.body||document.activeElement.id==='refresh')document.getElementById('students').innerHTML=d.students.map(row).join('');bindRows();}}
-function bindRows(){{document.querySelectorAll('.statusrow').forEach(el=>{{let sel=el.querySelector('.status-select'),tm=el.querySelector('.time-input'),btn=el.querySelector('.savebtn');sel.onchange=()=>{{if((sel.value==='遅刻'||sel.value==='早退')&&!tm.value){{let n=new Date();tm.value=String(n.getHours()).padStart(2,'0')+':'+String(n.getMinutes()).padStart(2,'0')}}}};btn.onclick=async()=>{{if(!sel.value){{alert('状態を選択してください');return}};let q=new URLSearchParams({{status:sel.value,status_time:tm.value,reason:el.querySelector('.reason-input').value}});let r=await fetch(`/api/update-record/${{encodeURIComponent(slug)}}/${{period}}/${{encodeURIComponent(el.dataset.id)}}`,{{method:'POST',headers:{{'Content-Type':'application/x-www-form-urlencoded'}},body:q}});let d=await r.json();if(!r.ok)alert(d.error||'保存できませんでした');else load()}}}})}}
+async function load(){{let r=await fetch('/api/period-status/'+encodeURIComponent(slug)+'/'+period,{{cache:'no-store'}});if(!r.ok)return;let d=await r.json();let st=document.getElementById('state');st.textContent=d.open?'受付中':(d.started?'受付終了':'未実施');st.className='pill '+(d.open?'open':(d.started?'closed':'unstarted'));document.getElementById('present').textContent=d.counts['出席']||0;document.getElementById('late').textContent=d.counts['遅刻']||0;document.getElementById('absent').textContent=d.counts['欠席']||0;document.getElementById('pending').textContent=d.pending||0;if(document.activeElement===document.body||document.activeElement.id==='refresh')document.getElementById('students').innerHTML=d.students.map(row).join('');bindRows();}}
+function bindRows(){{document.querySelectorAll('.statusrow').forEach(el=>{{let sel=el.querySelector('.status-select'),tm=el.querySelector('.time-input'),btn=el.querySelector('.savebtn');sel.onchange=()=>{{if((sel.value==='遅刻'||sel.value==='早退')&&!tm.value){{let n=new Date();tm.value=String(n.getHours()).padStart(2,'0')+':'+String(n.getMinutes()).padStart(2,'0')}}}};btn.onclick=async()=>{{if(!sel.value){{alert('状態を選択してください');return}};let q=new URLSearchParams({{status:sel.value,status_time:tm.value,reason:el.querySelector('.reason-input').value}});let r=await fetch('/api/update-record/'+encodeURIComponent(slug)+'/'+period+`/${{encodeURIComponent(el.dataset.id)}}`,{{method:'POST',headers:{{'Content-Type':'application/x-www-form-urlencoded'}},body:q}});let d=await r.json();if(!r.ok)alert(d.error||'保存できませんでした');else load()}}}})}}
 async function post(url,body=''){{let r=await fetch(url,{{method:'POST',headers:{{'Content-Type':'application/x-www-form-urlencoded'}},body}});let d=await r.json();if(!r.ok)alert(d.error||'処理できませんでした');else load()}}
-document.getElementById('start').onclick=()=>{{if(confirm(`${{period}}限のQR受付を開始しますか？`))post(`/api/start-period/${{encodeURIComponent(slug)}}/${{period}}`,new URLSearchParams({{start_time:document.getElementById('startTime').value,end_time:document.getElementById('endTime').value}}))}};
-document.getElementById('close').onclick=()=>{{if(confirm('受付を終了し、未登録者を欠席にしますか？'))post(`/api/close-period/${{encodeURIComponent(slug)}}/${{period}}`)}};document.getElementById('refresh').onclick=load;load();setInterval(()=>{{if(!['INPUT','SELECT'].includes(document.activeElement.tagName))load()}},2500);
+document.getElementById('start').onclick=()=>{{if(confirm(`${{period}}限のQR受付を開始しますか？`))post('/api/start-period/'+encodeURIComponent(slug)+'/'+period,new URLSearchParams({{start_time:document.getElementById('startTime').value,end_time:document.getElementById('endTime').value}}))}};
+document.getElementById('close').onclick=()=>{{if(confirm('受付を終了し、未登録者を欠席にしますか？'))post('/api/close-period/'+encodeURIComponent(slug)+'/'+period)}};document.getElementById('refresh').onclick=load;load();setInterval(()=>{{if(!['INPUT','SELECT'].includes(document.activeElement.tagName))load()}},2500);
 </script>"""
     return page(cl['class_name']+' 出席',body,js)
 
@@ -626,7 +635,14 @@ def admin_reports(message='',kind='ok',times=None,recipients=None):
 def school_settings_page(message='',kind='ok'):
     s=schools.get(DATA_DIR,school_code())
     relay=s['relay_url'] or (os.environ.get('GMAIL_RELAY_URL','') if school_code()=='default' else '')
+    period_enabled=period_attendance_enabled()
     return page('学校設定',f"""<div class='wrap'><div class='card top'><div class='big'>学校設定</div><a class='btn secondary' href='/teacher'>登校一覧へ</a></div>{msgbox(message,kind)}
+    <div class='card'><form method='post' action='/admin/school/attendance-mode'>
+    <div class='row'><label for='attendance-mode'>出席の取り方</label><select id='attendance-mode' name='mode'>
+    <option value='daily' {'selected' if not period_enabled else ''}>朝の登校のみ</option>
+    <option value='periods' {'selected' if period_enabled else ''}>朝の登校＋各時限の出欠</option>
+    </select></div><input type='hidden' name='csrf' value='{sign('attendance-mode')}'>
+    <button class='primary'>出席の取り方を保存</button></form></div>
     <div class='card'><form method='post' action='/admin/school' enctype='multipart/form-data'>
     <div class='row'><label>学校名</label><input name='name' maxlength='100' value='{html.escape(s['name'],quote=True)}' required></div>
     <div class='row'><label>登録担当者のメールアドレス（送信元）</label><input type='email' name='registrant_email' maxlength='254' value='{html.escape(s['registrant_email'],quote=True)}' {'required' if school_code()!='default' else ''}><p class='small'>この担当者のGoogleアカウントで公開したApps Scriptを設定してください。他のメールアドレスからは送信できません。</p></div>
@@ -1129,6 +1145,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.select_school():return
         u=urllib.parse.urlparse(self.path);p=u.path;qs=urllib.parse.parse_qs(u.query)
+        if p.startswith(('/teacher/class/','/board/','/class/','/qr/','/api/period-status/','/api/board-status/')) and not period_attendance_enabled():
+            message='この学校では時限別の出欠受付を利用していません。'
+            if p.startswith('/api/'):return self.send_json({'error':message},403)
+            return self.send_html(page('時限別の出欠',msgbox(message,'error')),403)
         if p=='/school-logo':
             fp=school_dir()/'logo.png'
             if not fp.is_file():return self.send_html('not found',404)
@@ -1259,6 +1279,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.select_school():return
         p=urllib.parse.urlparse(self.path).path
+        if p.startswith(('/student/login/','/attend/','/api/start-period/','/api/close-period/','/api/update-record/')) and not period_attendance_enabled():
+            message='この学校では時限別の出欠受付を利用していません。'
+            if p.startswith('/api/'):return self.send_json({'error':message},403)
+            return self.send_html(page('時限別の出欠',msgbox(message,'error')),403)
         if p=='/admin/schools/login' and not self.prefix():
             password=self.form().get('password','')
             if not SCHOOL_ADMIN_PASSWORD or not hmac.compare_digest(password,SCHOOL_ADMIN_PASSWORD):return self.send_html(page('学校管理ログイン',msgbox('パスワードが違います。','error')),401)
@@ -1275,6 +1299,17 @@ class Handler(BaseHTTPRequestHandler):
                 finally:CURRENT_SCHOOL.reset(token)
             except ValueError as e:return self.send_html(schools_page(str(e),'error'),400)
             return self.redirect('/admin/schools?created=1')
+        if p=='/admin/school/attendance-mode':
+            if not self.require_teacher():return
+            fields=self.form()
+            if verify(fields.get('csrf'))!='attendance-mode':return self.send_html('invalid request',403)
+            mode=fields.get('mode')
+            if mode not in ('daily','periods'):
+                return self.send_html(school_settings_page('出席の取り方を選択してください。','error'),400)
+            with db() as c:
+                c.execute('''INSERT INTO period_attendance_mode(id,enabled) VALUES(1,?)
+                             ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled''',(int(mode=='periods'),))
+            return self.redirect('/admin/school?saved=1')
         if p=='/admin/school':
             if not self.require_teacher():return
             try:
