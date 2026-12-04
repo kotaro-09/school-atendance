@@ -130,6 +130,8 @@ def init_db():
         if 'class_slug' not in cols: c.execute("ALTER TABLE students ADD COLUMN class_slug TEXT NOT NULL DEFAULT ''")
         if 'active' not in cols: c.execute('ALTER TABLE students ADD COLUMN active INTEGER NOT NULL DEFAULT 1')
         if 'updated_at' not in cols: c.execute("ALTER TABLE students ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''")
+        if not any(row['name']=='late_until' for row in c.execute('PRAGMA table_info(period_sessions)')):
+            c.execute("ALTER TABLE period_sessions ADD COLUMN late_until TEXT NOT NULL DEFAULT ''")
         for r in c.execute("SELECT student_id,class_name FROM students WHERE class_slug='' OR class_slug IS NULL").fetchall():
             c.execute('UPDATE students SET class_slug=? WHERE student_id=?',(class_slug(r['class_name']),r['student_id']))
         if school_code()=='default' and c.execute('SELECT count(*) FROM students').fetchone()[0]==0 and (APP_DIR/'students.csv').exists():
@@ -180,11 +182,12 @@ def start_school_reporter(code):
         c.row_factory=sqlite3.Row;c.execute('PRAGMA foreign_keys=ON');c.execute('PRAGMA journal_mode=WAL')
         return c
     def config():
-        school=schools.get(DATA_DIR,code)
-        if code!='default':
-            with connect() as conn:
+        with connect() as conn:
+            mode=conn.execute('SELECT enabled FROM period_attendance_mode WHERE id=1').fetchone()
+            if mode and mode['enabled']:return None
+            if code!='default':
                 _,recipients=get_report_settings(conn)
-            if not recipients:return None
+                if not recipients:return None
         # Other schools must use a relay deployed by their own registrant.
         return school_relay_config(code)
     def sender(relay,content):
@@ -256,9 +259,14 @@ def period_session(slug,period_no,date=None):
     with db() as c:
         return c.execute('SELECT * FROM period_sessions WHERE class_slug=? AND session_date=? AND period_no=?',(slug,date,int(period_no))).fetchone()
 
+def _open_session(c,slug,ts):
+    return c.execute("""SELECT * FROM period_sessions WHERE class_slug=? AND session_date=? AND closed_at IS NULL
+                        AND (late_until='' OR late_until>=?) ORDER BY period_no DESC,id DESC LIMIT 1""",
+                     (slug,ts[:10],ts)).fetchone()
+
 def current_open_session(slug):
     with db() as c:
-        return c.execute('SELECT * FROM period_sessions WHERE class_slug=? AND session_date=? AND closed_at IS NULL ORDER BY period_no DESC,id DESC LIMIT 1',(slug,today_text())).fetchone()
+        return _open_session(c,slug,now_text())
 
 def _close_session_in_conn(c,ses):
     if not ses or ses['closed_at'] is not None:return
@@ -270,14 +278,72 @@ def _close_session_in_conn(c,ses):
                   (ses['id'],st['student_id'],'欠席',ts,'auto'))
     c.execute('UPDATE period_sessions SET closed_at=? WHERE id=?',(ts,ses['id']))
 
+def expire_periods():
+    query="SELECT * FROM period_sessions WHERE closed_at IS NULL AND late_until<>'' AND late_until<?"
+    ts=now_text()
+    with db() as c:
+        if not c.execute(query+' LIMIT 1',(ts,)).fetchone():return
+        c.execute('BEGIN IMMEDIATE')
+        for ses in c.execute(query,(ts,)).fetchall():
+            _close_session_in_conn(c,ses)
+
+def expire_school_periods():
+    while True:
+        try:
+            for school in schools.all_schools(DATA_DIR):
+                token=CURRENT_SCHOOL.set(school['code'])
+                try:
+                    expire_periods()
+                except sqlite3.Error as exc:
+                    print(f"[時限別出欠] {school['code']}: {exc}",flush=True)
+                finally:
+                    CURRENT_SCHOOL.reset(token)
+        except sqlite3.Error as exc:
+            print(f"[時限別出欠] {exc}",flush=True)
+        time.sleep(5)
+
+def start_late_window(slug,period_no):
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        ts=now_text()
+        ses=_open_session(c,slug,ts)
+        if not ses or ses['period_no']!=period_no:
+            raise ValueError('受付中の時限を選択してください。')
+        if not ses['late_until']:
+            deadline=datetime.fromisoformat(ts)+timedelta(minutes=15)
+            c.execute('UPDATE period_sessions SET late_until=? WHERE id=?',
+                      (deadline.isoformat(sep=' '),ses['id']))
+
+def validate_period_times(start_time,end_time):
+    pattern=r'(?:[01][0-9]|2[0-3]):[0-5][0-9]'
+    if not (re.fullmatch(pattern,start_time) and re.fullmatch(pattern,end_time) and start_time<end_time):
+        raise ValueError('開始時刻と、開始より後の終了時刻を指定してください。')
+
+def save_period_times(slug,period_no,start_time,end_time):
+    validate_period_times(start_time,end_time)
+    with db() as c:
+        c.execute('INSERT OR REPLACE INTO period_defaults(class_slug,period_no,start_time,end_time) VALUES(?,?,?,?)',
+                  (slug,period_no,start_time,end_time))
+
 def open_period(slug,period_no,start_time='',end_time=''):
     period_no=int(period_no); start_time=(start_time or '').strip(); end_time=(end_time or '').strip(); ts=now_text(); date=today_text()
+    if start_time or end_time:validate_period_times(start_time,end_time)
     with db() as c:
-        # Only one QR reception can be open per class. Close another period first.
-        for old in c.execute('SELECT * FROM period_sessions WHERE class_slug=? AND session_date=? AND closed_at IS NULL AND period_no<>?',(slug,date,period_no)).fetchall():
-            _close_session_in_conn(c,old)
+        c.execute('BEGIN IMMEDIATE')
+        ts=now_text();date=ts[:10]
+        active=c.execute('SELECT * FROM period_sessions WHERE class_slug=? AND session_date=? AND closed_at IS NULL',
+                         (slug,date)).fetchall()
+        for old in active:
+            if old['late_until'] and old['late_until']>=ts:
+                raise ValueError('遅刻受付の終了後に次の受付を開始してください。')
+            if not old['late_until'] and old['period_no']!=period_no:
+                raise ValueError('受付中の時限を締め切ってから次の受付を開始してください。')
+            if old['period_no']!=period_no:
+                _close_session_in_conn(c,old)
         c.execute('INSERT OR REPLACE INTO period_defaults(class_slug,period_no,start_time,end_time) VALUES(?,?,?,?)',(slug,period_no,start_time,end_time))
         ses=c.execute('SELECT * FROM period_sessions WHERE class_slug=? AND session_date=? AND period_no=?',(slug,date,period_no)).fetchone()
+        if ses and ses['late_until']:
+            raise ValueError('この時限の登録は締め切りました。出欠一覧で修正してください。')
         if ses:
             c.execute('UPDATE period_sessions SET label=?,start_time=?,end_time=?,opened_at=?,closed_at=NULL WHERE id=?',(f'{period_no}限',start_time,end_time,ts,ses['id']))
             sid=ses['id']
@@ -296,6 +362,7 @@ def close_period(slug,period_no):
 def period_data(slug,period_no,public_base=''):
     cl=class_info(slug)
     if not cl:return None
+    expire_periods()
     period_no=int(period_no); defaults=get_period_defaults(slug).get(period_no,{'start_time':'','end_time':''}); ses=period_session(slug,period_no)
     with db() as c:
         ss=c.execute('SELECT student_id,name,photo FROM students WHERE active=1 AND class_slug=? ORDER BY student_id',(slug,)).fetchall()
@@ -316,7 +383,8 @@ def period_data(slug,period_no,public_base=''):
                          'status':status,'scan_time':rec['scan_time'] if rec else '','status_time':status_time,
                          'reason':rec['reason'] if rec else '','source':rec['source'] if rec else ''})
     return {'class_name':cl['class_name'],'class_slug':slug,'period_no':period_no,'label':f'{period_no}限','date':today_text(),
-            'open':bool(ses and ses['closed_at'] is None),'started':bool(ses),'opened_at':ses['opened_at'] if ses else '',
+            'open':bool(ses and ses['closed_at'] is None and (not ses['late_until'] or ses['late_until']>=now_text())),
+            'late_until':ses['late_until'] if ses else '', 'started':bool(ses),'opened_at':ses['opened_at'] if ses else '',
             'closed_at':ses['closed_at'] if ses else '','start_time':ses['start_time'] if ses else defaults['start_time'],
             'end_time':ses['end_time'] if ses else defaults['end_time'],'total':len(students),'pending':pending,'counts':counts,'students':students,
             'student_url':f'{public_base}/class/{urllib.parse.quote(slug)}' if public_base else ''}
@@ -352,24 +420,27 @@ def update_record(slug,period_no,student_id,status,status_time='',reason=''):
                   (ses['id'],student_id,status,scan,status_time,reason,now_text(),'teacher'))
 
 def record_qr(slug,student_id):
-    ses=current_open_session(slug)
-    if not ses:return None,False,''
-    ts=now_text(); qr_time=ts[11:16]; already=False
     with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        ts=now_text()
+        ses=_open_session(c,slug,ts)
+        if not ses:return None,False,''
         old=c.execute('SELECT * FROM period_attendance WHERE session_id=? AND student_id=?',(ses['id'],student_id)).fetchone()
-        if old and old['status']=='出席':
-            already=True; reg=old['scan_time'] or old['updated_at']
-            # v12以前にQR登録済みで時刻欄が空の場合は、既存の読取時刻から補完する。
+        if old and old['status'] in ('出席','遅刻'):
+            reg=old['scan_time'] or old['updated_at']
             if not old['status_time'] and reg:
                 c.execute('UPDATE period_attendance SET status_time=?,updated_at=? WHERE session_id=? AND student_id=?',
-                          (reg[11:16],now_text(),ses['id'],student_id))
-        else:
-            c.execute('''INSERT INTO period_attendance(session_id,student_id,status,scan_time,status_time,reason,updated_at,source)
-                         VALUES(?,?,?,?,?,'',?,?)
-                         ON CONFLICT(session_id,student_id) DO UPDATE SET status='出席',scan_time=excluded.scan_time,status_time=excluded.status_time,reason='',updated_at=excluded.updated_at,source='qr' ''',
-                      (ses['id'],student_id,'出席',ts,qr_time,ts,'qr'))
-            reg=ts
-    return ses,already,reg
+                          (reg[11:16],ts,ses['id'],student_id))
+            return dict(ses,registered_status=old['status']),True,reg
+        if old and old['source']=='manual':
+            return dict(ses,registered_status=old['status']),True,old['updated_at']
+        status='遅刻' if ses['late_until'] else '出席'
+        c.execute("""INSERT INTO period_attendance(session_id,student_id,status,scan_time,status_time,reason,updated_at,source)
+                     VALUES(?,?,?,?,?,'',?,'qr')
+                     ON CONFLICT(session_id,student_id) DO UPDATE SET status=excluded.status,scan_time=excluded.scan_time,
+                         status_time=excluded.status_time,reason='',updated_at=excluded.updated_at,source='qr'""",
+                  (ses['id'],student_id,status,ts,ts[11:16],ts))
+    return dict(ses,registered_status=status),False,ts
 
 # ---- v16: one daily arrival scan ----
 def daily_qr_token(date_text=None,refresh=False,now=None):
@@ -470,6 +541,14 @@ def teacher_login(message=''):
 
 def dashboard():
     school_link="<a class='btn secondary' href='/admin/schools'>学校管理</a>" if school_code()=='default' and SCHOOL_ADMIN_PASSWORD else ''
+    if period_attendance_enabled():
+        with db() as c:
+            classes=c.execute('SELECT DISTINCT class_name,class_slug FROM students WHERE active=1 ORDER BY class_name').fetchall()
+        links=''.join(f"<p><a class='btn primary' href='/teacher/class/{urllib.parse.quote(row['class_slug'])}'>{html.escape(row['class_name'])} 時限別の出欠</a></p>" for row in classes)
+        return page('時限別の出欠',f"""<div class='wrap'><div class='card top'><div class='big'>時限別の出欠</div>
+        <div class='actions'><a class='btn secondary' href='/admin/students'>学生管理</a><a class='btn secondary' href='/admin/school'>学校設定</a>{school_link}
+        <a class='btn secondary' href='/teacher/logout'>ログアウト</a></div></div>
+        <div class='card'><h2>クラス一覧</h2>{links or '<p>在籍学生が登録されていません。</p>'}</div></div>""")
     body=f"""<div class='wrap'>
     <div class='card top'><div><div class='big'>本日の登校状況</div><div class='muted'>{html.escape(today_text())}　全学生をクラスごとに表示します。</div></div>
     <div class='actions'><a class='btn primary' target='_blank' href='/teacher/daily-qr'>本日のQRを印刷</a><a class='btn primary' href='/teacher/barcode'>学生証バーコード受付</a><a class='btn secondary' href='/admin/students'>学生管理</a><a class='btn secondary' href='/admin/reports'>メール設定</a><a class='btn secondary' href='/admin/school'>学校設定</a>{school_link}<a class='btn secondary' href='/teacher/logout'>ログアウト</a></div></div>
@@ -574,9 +653,10 @@ def teacher_class_page(slug,period_no=1):
     if not cl:return page('クラスなし',"<div class='center card'>クラスが見つかりません。<br><a href='/teacher'>戻る</a></div>")
     period_no=max(1,min(PERIOD_COUNT,int(period_no or 1))); d=period_data(slug,period_no)
     tabs=''.join(f"<a class='periodtab {'active' if n==period_no else ''}' href='/teacher/class/{urllib.parse.quote(slug)}?period={n}'>{n}限</a>" for n in range(1,PERIOD_COUNT+1))
-    body=f"""<div class='wrap'><div class='card top'><div><div class='big'>{html.escape(cl['class_name'])} 本日の出欠</div><div class='muted'>QR受付終了後、未登録者は自動で欠席になります。例外だけ教師が修正してください。</div></div><div class='actions'><a class='btn secondary' href='/teacher'>クラス一覧</a><a class='btn secondary' target='_blank' href='/board/{urllib.parse.quote(slug)}'>電子黒板QR</a><a class='btn secondary' href='/export/{urllib.parse.quote(slug)}/today.xlsx'>確認用Excel</a><a class='btn secondary' href='/export/ringual/class/{urllib.parse.quote(slug)}/today.xlsx'>RINGUAL用Excel</a></div></div><div class='periodnav'>{tabs}</div>
+    settings=get_period_defaults(slug)[period_no]
+    body=f"""<div class='wrap'><div class='card top'><div><div class='big'>{html.escape(cl['class_name'])} 本日の出欠</div><div class='muted'>登録締め切り後の15分間は遅刻として受け付け、その後は未登録者を欠席にします。</div></div><div class='actions'><a class='btn secondary' href='/teacher'>クラス一覧</a><a class='btn secondary' target='_blank' href='/board/{urllib.parse.quote(slug)}'>電子黒板QR</a><a class='btn secondary' href='/export/{urllib.parse.quote(slug)}/today.xlsx'>確認用Excel</a><a class='btn secondary' href='/export/ringual/class/{urllib.parse.quote(slug)}/today.xlsx'>RINGUAL用Excel</a></div></div><div class='periodnav'>{tabs}</div>
     <div class='card'><div class='top'><div><h2>{period_no}限</h2><div id='state' class='pill unstarted'>未実施</div></div><div class='stats'><div><div class='muted'>出席</div><div id='present' class='count'>0</div></div><div><div class='muted'>遅刻</div><div id='late' class='count'>0</div></div><div><div class='muted'>欠席</div><div id='absent' class='count'>0</div></div><div><div class='muted'>未登録</div><div id='pending' class='count'>0</div></div></div></div>
-    <div class='periodmeta'><div class='timebox'><label class='small'>標準開始時刻</label><input id='startTime' type='time' value='{html.escape(d['start_time'])}'></div><div class='timebox'><label class='small'>標準終了時刻</label><input id='endTime' type='time' value='{html.escape(d['end_time'])}'></div><div class='actions'><button id='start' class='primary'>この時限のQR受付を開始</button><button id='close' class='danger'>受付終了 → 未登録を欠席</button></div></div><p class='small'>時刻を変更して受付開始すると、その時刻を次回の初期値として記憶します。遅刻・早退はQRでは受け付けず、下の一覧で教師が変更します。</p></div>
+    <div class='periodmeta'><div class='timebox'><label class='small'>標準開始時刻</label><input id='startTime' type='time' value='{html.escape(settings['start_time'])}'></div><div class='timebox'><label class='small'>標準終了時刻</label><input id='endTime' type='time' value='{html.escape(settings['end_time'])}'></div><div class='actions'><button id='start' class='primary'>この時限のQR受付を開始</button><button id='close' class='danger'>登録締め切り</button><button id='saveTimes' class='secondary'>時刻を保存</button></div></div><p class='small'>開始・終了時刻はクラスの時限ごとに保存できます。遅刻受付は「登録締め切り」を押した時点から始まります。</p></div>
     <div class='card'><div class='top'><div><h2>学生一覧</h2><div class='muted'>状態・時刻・理由を修正できます</div></div><button id='refresh' class='btn secondary'>再読込</button></div><div id='students'></div></div></div>"""
     js=f"""<script>
 const slug={json.dumps(slug)}, period={period_no};
@@ -584,11 +664,13 @@ const esc=s=>String(s??'').replace(/[&<>'"]/g,c=>({{'&':'&amp;','<':'&lt;','>':'
 const options={json.dumps(list(STATUS_OPTIONS),ensure_ascii=False)};
 function photo(s){{return s.photo?`<img class="photo" src="/photo/${{encodeURIComponent(s.photo)}}?v=${{encodeURIComponent(s.photo_v||'0')}}">`:`<div class="photo"></div>`}}
 function row(s){{let st=s.status||'未登録';let opts=(st==='未登録'?`<option value="" selected>未登録</option>`:'')+options.map(x=>`<option ${{x===st?'selected':''}}>${{x}}</option>`).join('');return `<div class="statusrow status-${{esc(st)}} statusgrid" data-id="${{esc(s.student_id)}}">${{photo(s)}}<div><div class="name">${{esc(s.name)}}</div><div class="sid">${{esc(s.student_id)}}</div>${{s.scan_time?`<div class="time">QR ${{esc(s.scan_time.slice(11,19))}}</div>`:''}}</div><select class="status-select">${{opts}}</select><input class="time-input" type="time" value="${{esc(s.status_time)}}" aria-label="時刻"><input class="reason-input" value="${{esc(s.reason)}}" placeholder="理由（例：電車遅延）"><button class="primary savebtn" type="button">保存</button></div>`}}
-async function load(){{let r=await fetch('/api/period-status/'+encodeURIComponent(slug)+'/'+period,{{cache:'no-store'}});if(!r.ok)return;let d=await r.json();let st=document.getElementById('state');st.textContent=d.open?'受付中':(d.started?'受付終了':'未実施');st.className='pill '+(d.open?'open':(d.started?'closed':'unstarted'));document.getElementById('present').textContent=d.counts['出席']||0;document.getElementById('late').textContent=d.counts['遅刻']||0;document.getElementById('absent').textContent=d.counts['欠席']||0;document.getElementById('pending').textContent=d.pending||0;if(document.activeElement===document.body||document.activeElement.id==='refresh')document.getElementById('students').innerHTML=d.students.map(row).join('');bindRows();}}
+async function load(){{let r=await fetch('/api/period-status/'+encodeURIComponent(slug)+'/'+period,{{cache:'no-store'}});if(!r.ok)return;let d=await r.json();let st=document.getElementById('state');st.textContent=d.open?(d.late_until?'遅刻受付中（'+d.late_until.slice(11,19)+'まで）':'受付中'):(d.started?'受付終了':'未実施');document.getElementById('close').disabled=!d.open||Boolean(d.late_until);document.getElementById('start').disabled=d.open||Boolean(d.late_until);st.className='pill '+(d.open?'open':(d.started?'closed':'unstarted'));document.getElementById('present').textContent=d.counts['出席']||0;document.getElementById('late').textContent=d.counts['遅刻']||0;document.getElementById('absent').textContent=d.counts['欠席']||0;document.getElementById('pending').textContent=d.pending||0;if(document.activeElement===document.body||document.activeElement.id==='refresh')document.getElementById('students').innerHTML=d.students.map(row).join('');bindRows();}}
 function bindRows(){{document.querySelectorAll('.statusrow').forEach(el=>{{let sel=el.querySelector('.status-select'),tm=el.querySelector('.time-input'),btn=el.querySelector('.savebtn');sel.onchange=()=>{{if((sel.value==='遅刻'||sel.value==='早退')&&!tm.value){{let n=new Date();tm.value=String(n.getHours()).padStart(2,'0')+':'+String(n.getMinutes()).padStart(2,'0')}}}};btn.onclick=async()=>{{if(!sel.value){{alert('状態を選択してください');return}};let q=new URLSearchParams({{status:sel.value,status_time:tm.value,reason:el.querySelector('.reason-input').value}});let r=await fetch('/api/update-record/'+encodeURIComponent(slug)+'/'+period+`/${{encodeURIComponent(el.dataset.id)}}`,{{method:'POST',headers:{{'Content-Type':'application/x-www-form-urlencoded'}},body:q}});let d=await r.json();if(!r.ok)alert(d.error||'保存できませんでした');else load()}}}})}}
 async function post(url,body=''){{let r=await fetch(url,{{method:'POST',headers:{{'Content-Type':'application/x-www-form-urlencoded'}},body}});let d=await r.json();if(!r.ok)alert(d.error||'処理できませんでした');else load()}}
+const times=()=>new URLSearchParams({{start_time:document.getElementById('startTime').value,end_time:document.getElementById('endTime').value}});
+document.getElementById('saveTimes').onclick=async()=>{{let r=await fetch('/api/period-times/'+encodeURIComponent(slug)+'/'+period,{{method:'POST',headers:{{'Content-Type':'application/x-www-form-urlencoded'}},body:times()}});let d=await r.json();alert(r.ok?'時刻を保存しました。':d.error)}};
 document.getElementById('start').onclick=()=>{{if(confirm(`${{period}}限のQR受付を開始しますか？`))post('/api/start-period/'+encodeURIComponent(slug)+'/'+period,new URLSearchParams({{start_time:document.getElementById('startTime').value,end_time:document.getElementById('endTime').value}}))}};
-document.getElementById('close').onclick=()=>{{if(confirm('受付を終了し、未登録者を欠席にしますか？'))post('/api/close-period/'+encodeURIComponent(slug)+'/'+period)}};document.getElementById('refresh').onclick=load;load();setInterval(()=>{{if(!['INPUT','SELECT'].includes(document.activeElement.tagName))load()}},2500);
+document.getElementById('close').onclick=()=>{{if(confirm('出席登録を締め切りますか？ 以後15分間は遅刻として受け付けます。'))post('/api/close-period/'+encodeURIComponent(slug)+'/'+period)}};document.getElementById('refresh').onclick=load;load();setInterval(()=>{{if(!['INPUT','SELECT'].includes(document.activeElement.tagName))load()}},2500);
 </script>"""
     return page(cl['class_name']+' 出席',body,js)
 
@@ -596,7 +678,7 @@ def board_page(slug):
     cl=class_info(slug)
     if not cl:return page('クラスなし','not found')
     body=f"""<div class='board'><div><div class='big'>{html.escape(cl['class_name'])} 出席登録</div><div id='period' class='big' style='font-size:25px;margin-top:8px'>受付待機中</div><div id='state' class='pill closed' style='margin:12px'>受付終了</div><div><img class='qr' src='/qr/{urllib.parse.quote(slug)}.svg'></div><div id='count' class='big'>0 / {cl['total']}</div><p class='muted'>先生が受付を開始した時限だけ登録できます</p></div></div>"""
-    js=f"""<script>const slug={json.dumps(slug)};async function ref(){{let r=await fetch('/api/board-status/'+encodeURIComponent(slug),{{cache:'no-store'}});let d=await r.json();let s=document.getElementById('state');s.textContent=d.open?'受付中':'受付終了';s.className='pill '+(d.open?'open':'closed');document.getElementById('period').textContent=d.open?d.label:'受付待機中';document.getElementById('count').textContent=d.present+' / '+d.total}}ref();setInterval(ref,1200)</script>"""
+    js=f"""<script>const slug={json.dumps(slug)};async function ref(){{let r=await fetch('/api/board-status/'+encodeURIComponent(slug),{{cache:'no-store'}});let d=await r.json();let s=document.getElementById('state');s.textContent=d.open?(d.late?'遅刻受付中':'受付中'):'受付終了';s.className='pill '+(d.open?'open':'closed');document.getElementById('period').textContent=d.open?d.label:'受付待機中';document.getElementById('count').textContent=d.present+' / '+d.total}}ref();setInterval(ref,1200)</script>"""
     return page(cl['class_name']+' QR',body,js)
 
 def student_login(slug,message=''):
@@ -610,12 +692,13 @@ def attend_page(slug,student,message=''):
         return page('クラス違い',f"<div class='center card'><div class='big'>クラスが違います</div><p>{html.escape(student['name'])} さんの登録クラスは {html.escape(student['class_name'])} です。</p><a class='btn secondary' href='/student/logout?next={urllib.parse.quote(slug)}'>端末登録を解除</a></div>")
     ses=current_open_session(slug); ph=photo_html(student['photo'])
     label=ses['label'] if ses else ''
-    note=msgbox(message,'error') if message else (f"<div class='notice ok'>{html.escape(label)}の受付中です。</div>" if ses else "<div class='notice'>現在、出席受付は開始されていません。</div>")
+    reception='遅刻受付' if ses and ses['late_until'] else '受付'
+    note=msgbox(message,'error') if message else (f"<div class='notice ok'>{html.escape(label)}の{reception}中です。</div>" if ses else "<div class='notice'>現在、出席受付は開始されていません。</div>")
     disabled="" if ses else "disabled style='opacity:.45;cursor:not-allowed'"
     return page('出席登録',f"""<div class='center card'><div class='big'>{html.escape(cn)} {html.escape(label)}</div><div class='student' style='margin:18px 0'>{ph}<div><div class='name'>{html.escape(student['name'])}</div><div class='sid'>{html.escape(student['student_id'])}</div></div></div>{note}<form method='post' action='/attend/{urllib.parse.quote(slug)}'><button {disabled} class='primary studentbtn' type='submit'>出席する</button></form><p class='small'>遅刻した場合はQRでは登録せず、先生に申し出てください。</p><p class='small'><a href='/student/logout?next={urllib.parse.quote(slug)}'>この端末の学生登録を解除</a></p></div>""")
 
 def done_page(slug,student,reg,already,ses):
-    cl=class_info(slug); cn=cl['class_name'] if cl else slug; text='すでに出席登録済みです' if already else '出席を登録しました'
+    cl=class_info(slug); cn=cl['class_name'] if cl else slug; status=ses['registered_status']; text=f'登録済み（{status}）' if already else f'{status}を登録しました'
     return page('登録完了',f"""<div class='center card'><div class='big'>✓ {html.escape(text)}</div><div class='muted' style='margin-top:6px'>{html.escape(cn)} {html.escape(ses['label'])}</div><div class='student present' style='margin:20px 0'>{photo_html(student['photo'])}<div><div class='name'>{html.escape(student['name'])}</div><div class='sid'>{html.escape(student['student_id'])}</div><div class='time'>{html.escape(reg)}</div></div></div></div>""")
 
 def admin_reports(message='',kind='ok',times=None,recipients=None):
@@ -640,7 +723,7 @@ def school_settings_page(message='',kind='ok'):
     <div class='card'><form method='post' action='/admin/school/attendance-mode'>
     <div class='row'><label for='attendance-mode'>出席の取り方</label><select id='attendance-mode' name='mode'>
     <option value='daily' {'selected' if not period_enabled else ''}>朝の登校のみ</option>
-    <option value='periods' {'selected' if period_enabled else ''}>朝の登校＋各時限の出欠</option>
+    <option value='periods' {'selected' if period_enabled else ''}>各時限の出欠のみ</option>
     </select></div><input type='hidden' name='csrf' value='{sign('attendance-mode')}'>
     <button class='primary'>出席の取り方を保存</button></form></div>
     <div class='card'><form method='post' action='/admin/school' enctype='multipart/form-data'>
@@ -1149,6 +1232,8 @@ class Handler(BaseHTTPRequestHandler):
             message='この学校では時限別の出欠受付を利用していません。'
             if p.startswith('/api/'):return self.send_json({'error':message},403)
             return self.send_html(page('時限別の出欠',msgbox(message,'error')),403)
+        if (p in ('/teacher/barcode','/teacher/daily-qr','/teacher/daily-qr.svg','/admin/reports') or p.startswith('/d/')) and period_attendance_enabled():
+            return self.send_html(page('登校受付',msgbox('この学校は時限別の出欠を利用しています。','error')),403)
         if p=='/school-logo':
             fp=school_dir()/'logo.png'
             if not fp.is_file():return self.send_html('not found',404)
@@ -1237,7 +1322,7 @@ class Handler(BaseHTTPRequestHandler):
             if ses:
                 label=ses['label']
                 with db() as c:present=c.execute("SELECT count(*) FROM period_attendance WHERE session_id=? AND status='出席'",(ses['id'],)).fetchone()[0]
-            return self.send_json({'open':bool(ses),'label':label,'total':cl['total'],'present':present})
+            return self.send_json({'open':bool(ses),'label':label,'total':cl['total'],'present':present,'late':bool(ses and ses['late_until'])})
         if p.startswith('/qr/') and p.endswith('.svg'):
             slug=urllib.parse.unquote(p[len('/qr/'):-4]);cl=class_info(slug)
             if not cl:return self.send_html('not found',404)
@@ -1279,10 +1364,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.select_school():return
         p=urllib.parse.urlparse(self.path).path
-        if p.startswith(('/student/login/','/attend/','/api/start-period/','/api/close-period/','/api/update-record/')) and not period_attendance_enabled():
+        if p.startswith(('/student/login/','/attend/','/api/start-period/','/api/close-period/','/api/update-record/','/api/period-times/')) and not period_attendance_enabled():
             message='この学校では時限別の出欠受付を利用していません。'
             if p.startswith('/api/'):return self.send_json({'error':message},403)
             return self.send_html(page('時限別の出欠',msgbox(message,'error')),403)
+        if (p in ('/api/barcode-arrival','/admin/reports','/admin/reports/test') or p.startswith(('/api/daily-record/','/student/register/'))) and period_attendance_enabled():
+            message='この学校は時限別の出欠を利用しています。'
+            if p.startswith('/api/'):return self.send_json({'error':message},403)
+            return self.send_html(page('登校受付',msgbox(message,'error')),403)
         if p=='/admin/schools/login' and not self.prefix():
             password=self.form().get('password','')
             if not SCHOOL_ADMIN_PASSWORD or not hmac.compare_digest(password,SCHOOL_ADMIN_PASSWORD):return self.send_html(page('学校管理ログイン',msgbox('パスワードが違います。','error')),401)
@@ -1361,12 +1450,26 @@ class Handler(BaseHTTPRequestHandler):
             if len(rest)!=2:return self.send_json({'error':'bad request'},400)
             slug=urllib.parse.unquote(rest[0]);period=int(rest[1]);f=self.form()
             if not class_info(slug):return self.send_json({'error':'not found'},404)
-            open_period(slug,period,f.get('start_time',''),f.get('end_time',''));return self.send_json({'ok':True})
+            try:open_period(slug,period,f.get('start_time',''),f.get('end_time',''))
+            except ValueError as exc:return self.send_json({'error':str(exc)},400)
+            return self.send_json({'ok':True})
+        if p.startswith('/api/period-times/'):
+            if not self.teacher_ok():return self.send_json({'error':'unauthorized'},401)
+            slug,_,period=p[len('/api/period-times/'):].partition('/')
+            slug=urllib.parse.unquote(slug)
+            if period not in ('1','2','3','4') or not class_info(slug):
+                return self.send_json({'error':'クラスまたは時限が見つかりません。'},404)
+            fields=self.form()
+            try:save_period_times(slug,int(period),fields.get('start_time',''),fields.get('end_time',''))
+            except ValueError as exc:return self.send_json({'error':str(exc)},400)
+            return self.send_json({'ok':True})
         if p.startswith('/api/close-period/'):
             if not self.teacher_ok():return self.send_json({'error':'unauthorized'},401)
             rest=p[len('/api/close-period/'):].split('/')
             if len(rest)!=2:return self.send_json({'error':'bad request'},400)
-            close_period(urllib.parse.unquote(rest[0]),int(rest[1]));return self.send_json({'ok':True})
+            try:start_late_window(urllib.parse.unquote(rest[0]),int(rest[1]))
+            except ValueError as exc:return self.send_json({'error':str(exc)},400)
+            return self.send_json({'ok':True})
         if p.startswith('/api/update-record/'):
             if not self.teacher_ok():return self.send_json({'error':'unauthorized'},401)
             rest=p[len('/api/update-record/'):].split('/')
@@ -1414,9 +1517,9 @@ class Handler(BaseHTTPRequestHandler):
             slug=urllib.parse.unquote(p[len('/attend/'):]);s=self.student()
             if not s:return self.redirect('/class/'+urllib.parse.quote(slug))
             if s['class_slug']!=slug:return self.send_html(attend_page(slug,s,'クラスが一致しません。'),403)
-            ses=current_open_session(slug)
-            if not ses:return self.send_html(attend_page(slug,s,'現在、出席受付は開始されていません。'),409)
-            ses,already,reg=record_qr(slug,s['student_id']);return self.send_html(done_page(slug,s,reg,already,ses))
+            ses,already,reg=record_qr(slug,s['student_id'])
+            if not ses:return self.send_html(attend_page(slug,s,'現在、出席を受け付けていません。'),409)
+            return self.send_html(done_page(slug,s,reg,already,ses))
         if p=='/admin/upload-students':
             if not self.teacher_ok():return self.redirect('/teacher')
             try:
@@ -1466,6 +1569,7 @@ def main():
             if code!='default':init_db();load_tenant_secret()
             start_school_reporter(code)
         finally:CURRENT_SCHOOL.reset(token)
+    threading.Thread(target=expire_school_periods,daemon=True).start()
     print('='*60);print('QR Attendance v19 Daily + Barcode + Gmail');print(f'Listening on 0.0.0.0:{PORT}');print(f'Data directory: {DATA_DIR}')
     if IS_RAILWAY:
         print('Railway cloud mode')
